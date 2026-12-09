@@ -163,6 +163,21 @@ impl Module for WebEnum {
                 _ => {}
             }
 
+            // Soft-404 baseline: many apps (SPAs, catch-all routers) answer 200
+            // with the same page for every path. Without a baseline every
+            // wordlist entry becomes a "Discovered Path" finding.
+            let baseline = Arc::new(soft404_baseline(&client, &service_base).await);
+            if let Some((st, len)) = *baseline {
+                let _ = tx.send(format!("[Web Enum] {} answers unknown paths with HTTP {} ({} bytes); filtering look-alike responses", service_base, st, len)).await;
+                findings.push(
+                    Finding::new(target, "web", "Catch-all Responses (soft 404)",
+                        &format!("{} returns HTTP {} with a ~{}-byte body for nonexistent paths; path findings that match it are suppressed.", service_base, st, len),
+                        Severity::Info,
+                    ).with_confidence(0.9)
+                    .with_evidence(vec![format!("GET {}/<random> returned HTTP {} ({} bytes)", service_base, st, len)]),
+                );
+            }
+
             // Concurrent directory enumeration using full wordlist
             let _ = tx.send(format!("[Web Enum] Directory enumeration on {} ({} paths, concurrency={})", service_base, dirs.len(), Settings::global().web_semaphore())).await;
             let sem = Arc::new(Semaphore::new(Settings::global().web_semaphore()));
@@ -174,6 +189,7 @@ impl Module for WebEnum {
                 let tx = tx.clone();
                 let sem = Arc::clone(&sem);
                 let dir = dir.clone();
+                let baseline = Arc::clone(&baseline);
 
                 handles.push(tokio::spawn(async move {
                     let _permit = sem.acquire().await.unwrap();
@@ -183,6 +199,10 @@ impl Module for WebEnum {
                     match result {
                         Ok(resp) => {
                             let status = resp.status().as_u16();
+                            let len = resp.bytes().await.map(|b| b.len()).unwrap_or(0);
+                            if is_soft404(*baseline, status, len) {
+                                return None;
+                            }
                             if status == 200 || status == 301 || status == 302 || status == 403 || status == 401 {
                                 let _ = tx.send(format!("[Web Enum] Found: {} → {}", url, status)).await;
                                 Some((dir, status))
@@ -332,7 +352,7 @@ impl Module for WebEnum {
                 if body_lower.contains("drupal") || body_lower.contains("drupal.js") || body_lower.contains("sites/default") || body_lower.contains("core/themes") {
                     cms_hits.push("Drupal");
                 }
-                if body_lower.contains("magento") || body_lower.contains("skin/frontend") || body_lower.contains("mage/") {
+                if body_lower.contains("magento") || body_lower.contains("skin/frontend") || body_lower.contains("/mage/") || body_lower.contains("\"mage/") /* not "image/x-icon" */ {
                     cms_hits.push("Magento");
                 }
                 if body_lower.contains("shopify") || body_lower.contains("myshopify") || body_lower.contains("cdn.shopify") {
@@ -605,6 +625,39 @@ impl Module for WebEnum {
     }
 }
 
+/// Probe two random paths. If both answer with the same status (other than
+/// 404/410) and similar body sizes, return that (status, body length) as the
+/// catch-all baseline.
+async fn soft404_baseline(client: &reqwest::Client, base: &str) -> Option<(u16, usize)> {
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let probe = format!("{}/sentinel-nx-{:016x}", base, rand::random::<u64>());
+        crate::core::throttle::pace().await;
+        let resp = client.get(&probe).send().await.ok()?;
+        let st = resp.status().as_u16();
+        let len = resp.bytes().await.map(|b| b.len()).unwrap_or(0);
+        seen.push((st, len));
+    }
+    let (a, b) = (seen[0], seen[1]);
+    if a.0 == 404 || a.0 == 410 || a.0 != b.0 || !similar_len(a.1, b.1) {
+        return None;
+    }
+    Some(a)
+}
+
+fn similar_len(a: usize, b: usize) -> bool {
+    let diff = a.abs_diff(b);
+    diff <= 64 || diff * 50 <= a.max(b) // within 64 bytes or 2%
+}
+
+/// Whether a response looks like the catch-all baseline.
+fn is_soft404(baseline: Option<(u16, usize)>, status: u16, len: usize) -> bool {
+    match baseline {
+        Some((st, blen)) => st == status && similar_len(blen, len),
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +687,15 @@ mod tests {
     fn test_extract_disallowed_paths_ignores_non_disallow_lines() {
         let body = "User-agent: Googlebot\nCrawl-delay: 10\nSitemap: https://x/sitemap.xml\n";
         assert!(extract_disallowed_paths(body).is_empty());
+    }
+
+    #[test]
+    fn soft404_filters_look_alike_responses_only() {
+        let b = Some((200u16, 1987usize));
+        assert!(is_soft404(b, 200, 1987));
+        assert!(is_soft404(b, 200, 2010));
+        assert!(!is_soft404(b, 200, 5400), "a different page is a real finding");
+        assert!(!is_soft404(b, 403, 1987), "a different status is a real finding");
+        assert!(!is_soft404(None, 200, 1987));
     }
 }

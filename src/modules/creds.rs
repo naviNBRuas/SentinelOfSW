@@ -436,11 +436,32 @@ async fn check_http_basic(target: &str, port: u16, user: &str, pass: &str) -> bo
         Err(_) => return false,
     };
 
+    // Only a resource that demands HTTP Basic auth can prove a credential:
+    // without credentials it must answer 401 with a Basic challenge, and with
+    // them it must stop answering 401. (Treating "anything but 401" as success
+    // reported admin:admin on every site with a login form.)
+    crate::core::throttle::pace().await;
+    let unauth = match client.get(&url).send().await {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let challenged = unauth.status().as_u16() == 401
+        && unauth.headers().get_all(reqwest::header::WWW_AUTHENTICATE).iter()
+            .any(|v| v.to_str().map(|s| s.to_ascii_lowercase().starts_with("basic")).unwrap_or(false));
+    if !challenged {
+        return false;
+    }
     crate::core::throttle::pace().await;
     match client.get(&url).basic_auth(user, Some(pass)).send().await {
-        Ok(resp) => resp.status().as_u16() != 401,
+        Ok(resp) => basic_auth_accepted(401, resp.status().as_u16()),
         Err(_) => false,
     }
+}
+
+/// A Basic-auth guess worked if the challenged resource (unauth status 401)
+/// now answers with a success or redirect status.
+fn basic_auth_accepted(unauth_status: u16, auth_status: u16) -> bool {
+    unauth_status == 401 && (200..400).contains(&auth_status)
 }
 
 async fn check_redis(stream: &mut TcpStream, pass: &str) -> bool {
@@ -737,5 +758,17 @@ async fn check_mongodb_raw(stream: &mut TcpStream) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod basic_auth_tests {
+    #[test]
+    fn basic_auth_needs_a_challenge_and_a_success() {
+        assert!(super::basic_auth_accepted(401, 200));
+        assert!(super::basic_auth_accepted(401, 302));
+        assert!(!super::basic_auth_accepted(401, 401));
+        assert!(!super::basic_auth_accepted(401, 403));
+        assert!(!super::basic_auth_accepted(302, 302), "a login-form redirect is not a credential");
     }
 }

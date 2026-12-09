@@ -20,6 +20,10 @@ patch version (`0.0.x`) carries fixes, per [CONTRIBUTING.md](CONTRIBUTING.md).
 - Finding ids collided when one module produced two findings in the same second.
 - Hydra brute force ran in the default (Beginner) mode; it now runs only in `--ctf` / `--full`.
 - Dropping the Docker manager outside a Tokio runtime panicked.
+- Web enumeration reported every wordlist path on catch-all / SPA servers (176 findings on OWASP Juice Shop, 11 after); a soft-404 baseline now filters look-alike responses.
+- The HTTP default-credential check counted any non-401 answer as a login (admin:admin "Critical" on DVWA's form login); it now needs a Basic challenge first.
+- Port-only CVE guesses (Apache 2.4.49 traversal on Apache 2.4.25, an IIS CVE on Apache) are reported as Info "Unverified CVE lead" and no longer build a CVE attack path.
+- Magento detection matched "image/x-icon".
 
 ### Security
 - The Docker tool container no longer runs `--privileged`, with `--pid=host`, the host filesystem or the Docker socket mounted; it uses the bridge network by default.

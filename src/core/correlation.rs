@@ -106,7 +106,8 @@ impl CorrelationEngine {
         // Path 6: Web + Exploit findings → Targeted Exploitation
         if has_web && !exploit_findings.is_empty() {
             let cve_refs: Vec<String> = exploit_findings.iter()
-                .filter(|t| t.contains("CVE")).cloned()
+                // Port-only CVE leads (no version match) do not support a path.
+                .filter(|t| t.contains("CVE") && !t.starts_with("Unverified CVE lead")).cloned()
                 .collect();
             if !cve_refs.is_empty() {
                 let mut p = AttackPath::new(
@@ -403,6 +404,15 @@ mod tests {
         add_finding(&mut store, "exploit", "CVE-2024-6387 on port 22", Severity::High);
         let paths = CorrelationEngine::correlate(&store, &[80]);
         assert!(paths.iter().any(|p| p.name == "CVE-Based Web Exploitation"));
+    }
+
+    #[test]
+    fn test_unverified_cve_leads_do_not_build_a_cve_path() {
+        let mut store = make_store();
+        add_finding(&mut store, "web", "Web Server Found", Severity::Info);
+        add_finding(&mut store, "exploit", "Unverified CVE lead: CVE-2021-41773 (port 80 only, no version match)", Severity::Info);
+        let paths = CorrelationEngine::correlate(&store, &[80]);
+        assert!(!paths.iter().any(|p| p.name == "CVE-Based Web Exploitation"));
     }
 
     #[test]
