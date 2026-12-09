@@ -38,7 +38,8 @@ Rules:
 
 - Every target host has to match an `in_scope` rule and must not match an
   `out_of_scope` rule. Exclusions always win. A wildcard covers subdomains but
-  not the apex. A CIDR target is expanded, and every address is checked.
+  not the apex. A CIDR target is expanded, and every address is checked. A URL
+  target keeps its port and path: only that service is tested, under that path.
 - Out of scope means the run is refused before any packet is sent (exit code
   3). If the manifest is invalid or has no `in_scope` rules, the run is refused
   too (exit code 2).
@@ -51,6 +52,21 @@ Rules:
 - `rate_limit_ms` and `--rate-limit` set the minimum gap between probes, and the
   larger value wins. `max_concurrency` and `--threads` cap concurrency, and the
   smaller value wins.
+- The limits also reach the external tools in `--docker` mode: nmap gets
+  `-T3 --max-rate --scan-delay`, ffuf `-t -rate`, gobuster `-t --delay`, nikto
+  `-Pause`, hydra `-t -W`. `--threads` can only lower a module's default.
+- nikto runs tuning classes 1-5 and 7 only. Set `"nikto_intrusive": true` in the
+  manifest to add 6 (denial of service), 8 (command execution) and 9 (SQL
+  injection).
+- A host that resolves to a loopback, private, link-local, CGNAT/tailnet
+  (100.64/10) or metadata (169.254.169.254) address is refused (exit code 3)
+  unless an `ip` or `cidr` in-scope rule lists that address. The check runs on
+  the seed target and again before every module, so a DNS answer that changes
+  later is caught. Names such as `127.1` or `2130706433` are rejected. Without
+  a manifest, `--allow-internal-targets` allows names that resolve internally
+  (lab use); IP literals typed on the command line are always allowed.
+- Run output is owner-only (directories 0700, files 0600) and an existing run
+  id is never overwritten.
 - `--modules a,b` narrows the module set further. It can never widen what the
   manifest allows.
 

@@ -99,8 +99,14 @@ impl Module for WebEnum {
         let ctf_files = Settings::global().ctf_file_wordlist(CTF_FILES)
             .unwrap_or_else(|_| CTF_FILES.iter().map(|s| s.to_string()).collect());
 
+        // A URL target names one service: test that scheme and port only, under
+        // the path the operator gave, instead of guessing common web ports.
+        let url_hint = crate::core::target::url_hint();
         let web_services: Vec<String> = if target.starts_with("http") {
             vec![target.to_string()]
+        } else if let Some(h) = url_hint.filter(|h| h.port.is_some() || h.scheme == "https") {
+            let port = h.port.unwrap_or(if h.scheme == "https" { 443 } else { 80 });
+            vec![format!("{}://{}:{}", h.scheme, h.host, port)]
         } else {
             let common_web_ports: &[u16] = &[80, 443, 8080, 8443, 8000, 3000, 5000, 8888, 9090];
             let mut web_ports: Vec<u16> = open_ports.iter().copied().filter(|p| !common_web_ports.contains(p)).collect();
@@ -140,7 +146,9 @@ impl Module for WebEnum {
 
         // Iterate over all discovered web services for directory/CTF scans
         for service_url in &web_services {
-            let service_base = service_url.trim_end_matches('/');
+            let base_path = url_hint.map(|h| h.path.trim_end_matches('/')).unwrap_or("");
+            let service_base_owned = format!("{}{}", service_url.trim_end_matches('/'), base_path);
+            let service_base = service_base_owned.as_str();
             let _ = tx.send(format!("[Web Enum] Scanning {}...", service_base)).await;
 
             // Check robots.txt
@@ -166,7 +174,7 @@ impl Module for WebEnum {
             // Soft-404 baseline: many apps (SPAs, catch-all routers) answer 200
             // with the same page for every path. Without a baseline every
             // wordlist entry becomes a "Discovered Path" finding.
-            let baseline = Arc::new(soft404_baseline(&client, &service_base).await);
+            let baseline = Arc::new(soft404_baseline(&client, service_base).await);
             if let Some((st, len)) = *baseline {
                 let _ = tx.send(format!("[Web Enum] {} answers unknown paths with HTTP {} ({} bytes); filtering look-alike responses", service_base, st, len)).await;
                 findings.push(

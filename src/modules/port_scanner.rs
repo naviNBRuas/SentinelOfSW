@@ -143,9 +143,9 @@ impl PortScanner {
     async fn scan_with_nmap(target: &str, ports: &[u16], is_ctf: bool, tx: &Sender<String>) -> Vec<Finding> {
         let docker = global_docker();
         let nmap_args = if is_ctf {
-            vec!["-sV", "--version-intensity", "9", "-T4", "--open"]
+            vec!["-sV", "--version-intensity", "9", "--open"]
         } else {
-            vec!["-sV", "-T4", "--open"]
+            vec!["-sV", "--open"]
         };
 
         let _ = tx.send(format!("[Port Scanner] Running nmap scan ({} ports)...", ports.len())).await;

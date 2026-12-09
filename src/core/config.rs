@@ -197,7 +197,7 @@ impl Settings {
     }
 
     pub fn dns_semaphore(&self) -> usize {
-        self.concurrency.dns_semaphore
+        crate::core::throttle::concurrency(self.concurrency.dns_semaphore)
     }
 
     pub fn web_semaphore(&self) -> usize {
@@ -393,6 +393,6 @@ fn default_osint_ua() -> String { "Sentinel OSINT/1.0".into() }
 fn default_wordlist_subdomains() -> String { "wordlists/subdomains.txt".into() }
 fn default_wordlist_directories() -> String { "wordlists/directories.txt".into() }
 fn default_wordlist_ctf() -> String { "wordlists/ctf_files.txt".into() }
-fn default_docker_image() -> String { "kalilinux/kali-rolling".into() }
+fn default_docker_image() -> String { crate::core::docker::DEFAULT_IMAGE.into() }
 
 // Note: additional impl blocks exist above for Settings, ScanConfig, PortConfig, etc.

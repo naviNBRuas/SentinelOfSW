@@ -80,6 +80,10 @@ async fn attempt_axfr(domain: &str) -> Result<Option<Vec<String>>, anyhow::Error
         if !crate::core::scope::host_allowed(ns) {
             continue;
         }
+        // ...and the nameserver must not resolve to an internal address.
+        if crate::core::netguard::resolve_and_check(ns).await.is_err() {
+            continue;
+        }
         let addr = format!("{}:53", ns);
         if let Ok(mut stream) = TcpStream::connect(&addr).await {
             // Build AXFR query packet

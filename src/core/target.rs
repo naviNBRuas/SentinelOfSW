@@ -16,6 +16,65 @@ pub struct Target {
     pub target_type: TargetType,
     pub display: String,
     pub normalized: String,
+    /// URL targets only: the scheme, explicit port and path the operator gave.
+    /// `normalized` is the bare host (modules take a host), so these keep what
+    /// would otherwise be lost: the service to test and the path it is under.
+    #[serde(default)]
+    pub scheme: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub path: String,
+}
+
+/// The service a URL target names, for modules that probe web services.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlHint {
+    pub scheme: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub path: String,
+}
+
+static URL_HINT: std::sync::OnceLock<Option<UrlHint>> = std::sync::OnceLock::new();
+
+/// Record the URL target (if any) for [`url_hint`]. Call once at start-up.
+pub fn set_url_hint(t: &Target) {
+    let hint = match (&t.target_type, &t.scheme) {
+        (TargetType::Url(_), Some(scheme)) => Some(UrlHint {
+            scheme: scheme.clone(),
+            host: host_of(&t.display),
+            port: t.port,
+            path: t.path.clone(),
+        }),
+        _ => None,
+    };
+    let _ = URL_HINT.set(hint);
+}
+
+pub fn url_hint() -> Option<&'static UrlHint> {
+    URL_HINT.get().and_then(|h| h.as_ref())
+}
+
+/// Split `scheme://authority/path` into its parts. `original` keeps the
+/// operator's casing for the path; scheme and host are lower-cased.
+fn split_url(original: &str) -> Option<(String, String, Option<u16>, String)> {
+    let (scheme, rest) = original.split_once("://")?;
+    let end = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    let authority = authority.to_lowercase();
+    let (host, port) = if let Some(r) = authority.strip_prefix('[') {
+        let (h, after) = r.split_once(']')?;
+        (format!("[{}]", h), after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()))
+    } else if authority.parse::<IpAddr>().is_ok() {
+        (authority.clone(), None)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h.to_string(), p.parse::<u16>().ok()),
+            _ => (authority.clone(), None),
+        }
+    };
+    Some((scheme.to_lowercase(), host, port, path.to_string()))
 }
 
 impl Target {
@@ -30,11 +89,18 @@ impl Target {
                 .unwrap_or(&input);
             let display = host.to_string();
             let normalized = strip_common_ports(host);
+            let (scheme, port, path) = match split_url(raw.trim()) {
+                Some((sc, _h, p, path)) => (Some(sc), p, path),
+                None => (None, None, String::new()),
+            };
             return Self {
                 raw: input.clone(),
                 target_type: TargetType::Url(input),
                 display,
                 normalized,
+                scheme,
+                port,
+                path,
             };
         }
 
@@ -44,6 +110,9 @@ impl Target {
                 target_type: TargetType::Cidr(input.clone()),
                 display: input.clone(),
                 normalized: input,
+                scheme: None,
+                port: None,
+                path: String::new(),
             };
         }
 
@@ -53,6 +122,9 @@ impl Target {
                 target_type: TargetType::Ip(ip),
                 display: input.clone(),
                 normalized: input,
+                scheme: None,
+                port: None,
+                path: String::new(),
             };
         }
 
@@ -61,6 +133,9 @@ impl Target {
             target_type: TargetType::Domain(input.clone()),
             display: input.clone(),
             normalized: input,
+            scheme: None,
+            port: None,
+            path: String::new(),
         }
     }
 
@@ -100,6 +175,9 @@ impl Target {
             TargetType::Url(u) => {
                 if !(u.starts_with("http://") || u.starts_with("https://")) {
                     return Err(format!("URL {:?} must use http or https", u));
+                }
+                if !self.path.chars().all(|c| c.is_ascii_alphanumeric() || "/-._~%".contains(c)) || self.path.split('/').any(|s| s == "..") {
+                    return Err(format!("URL path {:?} contains characters that are not allowed", self.path));
                 }
                 let host = host_of(&self.normalized);
                 if host.parse::<IpAddr>().is_ok() || crate::core::scope::valid_hostname(&host) {
@@ -192,6 +270,33 @@ mod tests {
         assert!(Target::detect("ftp://a.com").validate().is_err());
         assert!(Target::detect("10.0.0.0/8").validate().is_err());
         assert!(Target::detect("http://a.com`id`/").validate().is_err());
+    }
+
+    #[test]
+    fn url_target_keeps_port_and_path() {
+        let t = Target::detect("https://Example.com:8443/Admin/Panel");
+        assert_eq!(t.scheme.as_deref(), Some("https"));
+        assert_eq!(t.port, Some(8443));
+        assert_eq!(t.path, "/Admin/Panel");
+        assert_eq!(t.normalized, "example.com");
+        assert!(t.validate().is_ok());
+        let t = Target::detect("http://example.com:8080/");
+        assert_eq!((t.port, t.path.as_str()), (Some(8080), "/"));
+        let t = Target::detect("http://[::1]:8080/x");
+        assert_eq!(t.port, Some(8080));
+        assert_eq!(t.path, "/x");
+        assert!(Target::detect("http://a.com/a b").validate().is_err());
+        assert!(Target::detect("http://a.com/../etc").validate().is_err());
+        assert!(Target::detect("http://a.com/x?y=1").validate().is_err());
+    }
+
+    #[test]
+    fn numeric_ish_hosts_are_rejected() {
+        for bad in ["127.1", "2130706433", "0x7f000001", "10.1", "http://127.1/", "http://2130706433:8080/", "a.0x10"] {
+            assert!(Target::detect(bad).validate().is_err(), "{} must be rejected", bad);
+        }
+        assert!(Target::detect("127.0.0.1").validate().is_ok());
+        assert!(Target::detect("host1.example.com").validate().is_ok());
     }
 
     #[test]

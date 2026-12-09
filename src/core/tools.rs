@@ -109,12 +109,81 @@ pub async fn run_tool(
     }
 }
 
+use crate::core::throttle::Pacing;
+
+/// nmap pacing: never faster than `-T3`, `--max-rate` / `--scan-delay` from
+/// the effective rate limit, and a connect scan (`-sT`) so it needs neither
+/// root nor NET_RAW inside the sandbox.
+pub fn nmap_pacing_args(p: &Pacing) -> Vec<String> {
+    let mut a: Vec<String> = vec!["-sT".into(), "-T3".into()];
+    if let Some(r) = p.rate_per_sec {
+        a.push("--max-rate".into());
+        a.push(r.to_string());
+    }
+    if let Some(d) = p.delay_ms {
+        a.push("--scan-delay".into());
+        a.push(format!("{}ms", d));
+    }
+    a
+}
+
+/// ffuf: `-t` threads and `-rate` (requests per second).
+pub fn ffuf_pacing_args(p: &Pacing) -> Vec<String> {
+    let mut a: Vec<String> = vec!["-t".into(), p.threads.to_string()];
+    if let Some(r) = p.rate_per_sec {
+        a.push("-rate".into());
+        a.push(r.to_string());
+    }
+    a
+}
+
+/// gobuster: `-t` threads and `--delay` between requests per thread.
+pub fn gobuster_pacing_args(p: &Pacing) -> Vec<String> {
+    let mut a: Vec<String> = vec!["-t".into(), p.threads.to_string()];
+    if let Some(d) = p.delay_ms {
+        a.push("--delay".into());
+        // `--delay` is per thread, so scale it to keep the global gap.
+        a.push(format!("{}ms", d * p.threads as u64));
+    }
+    a
+}
+
+/// nikto: `-Pause` seconds between requests.
+pub fn nikto_pacing_args(p: &Pacing) -> Vec<String> {
+    match p.delay_ms {
+        Some(d) => vec!["-Pause".into(), format!("{:.3}", d as f64 / 1000.0)],
+        None => Vec::new(),
+    }
+}
+
+/// hydra: `-t` tasks, and `-W` wait between a task's attempts when limited.
+pub fn hydra_pacing_args(p: &Pacing) -> Vec<String> {
+    let mut a: Vec<String> = vec!["-t".into(), p.threads.to_string()];
+    if let Some(d) = p.delay_ms {
+        let secs = (d * p.threads as u64).div_ceil(1000);
+        if secs > 0 {
+            a.push("-W".into());
+            a.push(secs.to_string());
+        }
+    }
+    a
+}
+
+/// nikto tuning classes. 6 (denial of service), 8 (command execution) and 9
+/// (SQL injection) are only added when the scope manifest explicitly allows
+/// intrusive nikto checks.
+pub fn nikto_tuning(intrusive_allowed: bool) -> &'static str {
+    if intrusive_allowed { "123456789" } else { "12345" }
+}
+
 /// Convenient wrapper: run Nmap scan
 pub async fn run_nmap(target: &str, ports: &[u16], args: &[&str], docker: Option<&DockerManager>, timeout: u64) -> ToolResult {
     let mut all_args: Vec<String> = Vec::new();
     all_args.push("-oG".into());
     all_args.push("-".into()); // Grepable output to stdout
-    all_args.extend(args.iter().map(|a| a.to_string()));
+    // Caller-supplied timing templates would override the pacing below.
+    all_args.extend(args.iter().filter(|a| !a.starts_with("-T")).map(|a| a.to_string()));
+    all_args.extend(nmap_pacing_args(&Pacing::current(1)));
 
     if !ports.is_empty() {
         let port_str = ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
@@ -128,24 +197,34 @@ pub async fn run_nmap(target: &str, ports: &[u16], args: &[&str], docker: Option
     run_tool("nmap", &str_args, docker, timeout).await
 }
 
+fn with_extra<'a>(base: Vec<&'a str>, extra: &'a [String]) -> Vec<&'a str> {
+    let mut v = base;
+    v.extend(extra.iter().map(|s| s.as_str()));
+    v
+}
+
 /// Wrapper: run Nikto web scan
 pub async fn run_nikto(target: &str, port: u16, docker: Option<&DockerManager>, timeout: u64) -> ToolResult {
     let url = format!("http://{}:{}", target, port);
-    let args = vec!["-h", &url, "-nointeractive", "-Tuning", "123456789"];
+    let pace = nikto_pacing_args(&Pacing::current(1));
+    let tuning = nikto_tuning(crate::core::scope::global().map(|m| m.nikto_intrusive).unwrap_or(false));
+    let args = with_extra(vec!["-h", &url, "-nointeractive", "-Tuning", tuning], &pace);
     run_tool("nikto", &args, docker, timeout).await
 }
 
 /// Wrapper: run Ffuf directory scan
 pub async fn run_ffuf(target: &str, port: u16, wordlist: &str, docker: Option<&DockerManager>, timeout: u64) -> ToolResult {
     let url = format!("http://{}:{}/FUZZ", target, port);
-    let args = vec!["-u", &url, "-w", wordlist, "-fc", "404", "-t", "50", "-timeout", "3"];
+    let pace = ffuf_pacing_args(&Pacing::current(50));
+    let args = with_extra(vec!["-u", &url, "-w", wordlist, "-fc", "404", "-timeout", "3"], &pace);
     run_tool("ffuf", &args, docker, timeout).await
 }
 
 /// Wrapper: run Gobuster directory scan
 pub async fn run_gobuster(target: &str, port: u16, wordlist: &str, docker: Option<&DockerManager>, timeout: u64) -> ToolResult {
     let url = format!("http://{}:{}", target, port);
-    let args = vec!["dir", "-u", &url, "-w", wordlist, "-x", "php,txt,html,asp,aspx,jsp,do,js", "-t", "30", "-s", "200,204,301,302,307,401,403"];
+    let pace = gobuster_pacing_args(&Pacing::current(30));
+    let args = with_extra(vec!["dir", "-u", &url, "-w", wordlist, "-x", "php,txt,html,asp,aspx,jsp,do,js", "-s", "200,204,301,302,307,401,403"], &pace);
     run_tool("gobuster", &args, docker, timeout).await
 }
 
@@ -153,7 +232,10 @@ pub async fn run_gobuster(target: &str, port: u16, wordlist: &str, docker: Optio
 pub async fn run_hydra(target: &str, service: &str, port: u16, user: &str, passlist: &str, docker: Option<&DockerManager>, timeout: u64) -> ToolResult {
     let port_str = port.to_string();
     let url = format!("{}://{}", service, target);
-    let args = vec!["-l", user, "-P", passlist, "-s", &port_str, "-t", "4", "-o", "/dev/stdout", &url];
+    let pace = hydra_pacing_args(&Pacing::current(4));
+    // -I: do not read or write a restore file (the container root is read-only).
+    let args = with_extra(vec!["-l", user, "-P", passlist, "-s", &port_str, "-I", "-o", "/dev/stdout"], &pace)
+        .into_iter().chain(std::iter::once(url.as_str())).collect::<Vec<_>>();
     run_tool("hydra", &args, docker, timeout).await
 }
 
@@ -193,4 +275,47 @@ pub async fn run_ldapsearch(target: &str, base_dn: &str, docker: Option<&DockerM
 /// Check if a system binary is available
 pub fn is_tool_available(binary: &str) -> bool {
     which::which(binary).is_ok()
+}
+
+#[cfg(test)]
+mod pacing_arg_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn limited() -> Pacing { Pacing::from_parts(Some(Duration::from_millis(500)), 50) }
+
+    #[test]
+    fn nmap_gets_rate_delay_and_t3() {
+        let a = nmap_pacing_args(&limited());
+        assert!(a.contains(&"-T3".to_string()) && a.contains(&"-sT".to_string()));
+        assert!(a.windows(2).any(|w| w == ["--max-rate", "2"]));
+        assert!(a.windows(2).any(|w| w == ["--scan-delay", "500ms"]));
+        assert!(!a.iter().any(|x| x == "-T4" || x == "-T5"));
+    }
+
+    #[test]
+    fn ffuf_gobuster_nikto_hydra_get_their_limits() {
+        let p = limited();
+        assert_eq!(ffuf_pacing_args(&p), ["-t", "2", "-rate", "2"]);
+        assert_eq!(gobuster_pacing_args(&p), ["-t", "2", "--delay", "1000ms"]);
+        assert_eq!(nikto_pacing_args(&p), ["-Pause", "0.500"]);
+        assert_eq!(hydra_pacing_args(&p), ["-t", "2", "-W", "1"]);
+    }
+
+    #[test]
+    fn unlimited_keeps_defaults_without_rate_flags() {
+        let p = Pacing::from_parts(None, 30);
+        assert_eq!(ffuf_pacing_args(&p), ["-t", "30"]);
+        assert!(nikto_pacing_args(&p).is_empty());
+        assert_eq!(gobuster_pacing_args(&p), ["-t", "30"]);
+    }
+
+    #[test]
+    fn nikto_never_runs_dos_exec_sqli_unless_the_manifest_allows() {
+        let t = nikto_tuning(false);
+        for bad in ['6', '8', '9'] {
+            assert!(!t.contains(bad), "tuning {} present in {}", bad, t);
+        }
+        assert!(nikto_tuning(true).contains('6'));
+    }
 }

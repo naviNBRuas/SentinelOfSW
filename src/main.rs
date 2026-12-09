@@ -99,7 +99,7 @@ struct Cli {
     #[arg(long)]
     docker: bool,
 
-    /// Docker image to use (default: kalilinux/kali-rolling)
+    /// Docker image to use, pinned by digest (default: a pinned kali-rolling)
     #[arg(long)]
     docker_image: Option<String>,
 
@@ -161,10 +161,15 @@ struct Cli {
     #[arg(long, value_name = "LIST")]
     modules: Option<String>,
 
-    /// Docker network for the tool container (default: bridge; "host" to reach
-    /// services bound to localhost, or a named lab network)
+    /// Docker network for the tool container (default: bridge, or a named lab
+    /// network; "host" is refused)
     #[arg(long, value_name = "NAME")]
     docker_network: Option<String>,
+
+    /// Lab switch: with no --scope manifest, allow host names that resolve to
+    /// loopback/private/tailnet addresses (a manifest must list them instead)
+    #[arg(long)]
+    allow_internal_targets: bool,
 }
 
 #[tokio::main]
@@ -289,6 +294,14 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        crate::core::netguard::set_allow_internal(cli.allow_internal_targets);
+        for h in t.hosts() {
+            if let Err(why) = crate::core::netguard::resolve_and_check(&crate::core::target::host_of(&h)).await {
+                eprintln!("Error: refusing target: {}", why);
+                std::process::exit(3);
+            }
+        }
+        crate::core::target::set_url_hint(&t);
         let hosts = t.hosts();
         if hosts.len() > 1 && !cli.headless {
             eprintln!("[Target] CIDR detected: expanded to {} hosts", hosts.len());
@@ -323,12 +336,16 @@ async fn main() -> anyhow::Result<()> {
                 std::process::exit(2);
             }
             let dir = std::path::Path::new(ws).join("runs").join(&run_id);
-            if let Err(e) = std::fs::create_dir_all(dir.join("reports")) {
+            if dir.exists() {
+                eprintln!("Error: run directory {} already exists; refusing to overwrite an earlier run", dir.display());
+                std::process::exit(2);
+            }
+            if let Err(e) = crate::core::fsutil::create_private_dir(&dir.join("reports")) {
                 eprintln!("Error: cannot create workspace run dir {}: {}", dir.display(), e);
                 std::process::exit(2);
             }
             if let Some(m) = manifest.as_ref() {
-                let _ = std::fs::write(dir.join("scope.json"), serde_json::to_string_pretty(m).unwrap_or_default());
+                let _ = crate::core::fsutil::write_private(&dir.join("scope.json"), serde_json::to_string_pretty(m).unwrap_or_default());
             }
             Some(dir)
         }
@@ -373,6 +390,10 @@ async fn main() -> anyhow::Result<()> {
     let _docker_mgr = if cli.docker {
         let _ = Settings::global();
         let image = cli.docker_image.as_deref().unwrap_or_else(|| Settings::global().docker_image());
+        if let Err(e) = crate::core::docker::validate_image(image) {
+            eprintln!("Error: {}", e);
+            std::process::exit(2);
+        }
         let mgr = match DockerManager::new(Some(image)).with_network(cli.docker_network.as_deref().unwrap_or("bridge")) {
             Ok(m) => m,
             Err(e) => {
@@ -462,7 +483,7 @@ async fn main() -> anyhow::Result<()> {
                 run_dir: run_dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
             })?;
             if let Some(d) = run_dir.as_ref() {
-                std::fs::write(d.join("report.json"), &doc)?;
+                crate::core::fsutil::write_private(&d.join("report.json"), &doc)?;
             }
             println!("{}", doc);
         } else if targets.len() > 1 {
@@ -875,6 +896,18 @@ async fn run_tui(target: &str, mode: WorkflowMode, vpn: Option<Arc<VpnManager>>,
     Ok(())
 }
 
+/// Re-resolve the target before a module sends traffic and refuse it if it
+/// now points at an internal address (DNS rebinding after the seed check).
+async fn rebind_guard(target: &str, tx: &mpsc::Sender<String>) -> bool {
+    match crate::core::netguard::resolve_and_check(&crate::core::target::host_of(target)).await {
+        Ok(()) => true,
+        Err(why) => {
+            let _ = tx.send(format!("[SCOPE] Skipping module: {}", why)).await;
+            false
+        }
+    }
+}
+
 async fn run_scanner(target: &str, mode: WorkflowMode, tx: mpsc::Sender<String>, orch: Arc<Mutex<WorkflowOrchestrator>>, report_path: &str) {
     let registry = ModuleRegistry::build_default();
 
@@ -889,6 +922,10 @@ async fn run_scanner(target: &str, mode: WorkflowMode, tx: mpsc::Sender<String>,
     for &module_name in &phase1_modules {
         if !crate::core::scope::module_allowed(module_name) {
             let _ = tx.send(format!("[INFO] Skipping {} (not allowed by --modules/--scope)", module_name)).await;
+            mark_task(module_name, TaskStatus::Completed);
+            continue;
+        }
+        if !rebind_guard(target, &tx).await {
             mark_task(module_name, TaskStatus::Completed);
             continue;
         }
@@ -954,6 +991,10 @@ async fn run_scanner(target: &str, mode: WorkflowMode, tx: mpsc::Sender<String>,
             continue;
         }
 
+        if !rebind_guard(target, &tx).await {
+            mark_task(&step.module, TaskStatus::Completed);
+            continue;
+        }
         if let Some(module) = registry.get(&step.module) {
             mark_task(&step.module, TaskStatus::Running);
             let _ = tx.send(format!("[INFO] Starting: {} ({})", step.description, step.module)).await;
@@ -998,6 +1039,9 @@ async fn run_scanner(target: &str, mode: WorkflowMode, tx: mpsc::Sender<String>,
         for fu in followups {
             let _ = tx.send(format!("[CHAIN] {} → {}", fu.module, fu.rationale)).await;
             if !crate::core::scope::module_allowed(&fu.module) {
+                continue;
+            }
+            if !rebind_guard(target, &tx).await {
                 continue;
             }
             if let Some(module) = registry.get(&fu.module) {

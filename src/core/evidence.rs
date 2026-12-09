@@ -1,7 +1,6 @@
 use crate::core::config::Settings;
 use crate::core::findings::{AttackPath, Finding, FindingStore};
 use chrono::Utc;
-use std::fs;
 use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::{Serialize, Deserialize};
@@ -43,8 +42,8 @@ impl EvidenceManager {
         let clean_target = target.replace("/", "_").replace(":", "_").replace(".", "_");
         let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
         let run_dir = Path::new(base_path).join(format!("{}_{}", clean_target, timestamp));
-        fs::create_dir_all(&run_dir)?;
-        fs::create_dir_all(run_dir.join("evidence"))?;
+        crate::core::fsutil::create_private_dir(&run_dir)?;
+        crate::core::fsutil::create_private_dir(&run_dir.join("evidence"))?;
         Ok(Self { run_dir, target: target.to_string() })
     }
 
@@ -68,17 +67,17 @@ impl EvidenceManager {
         };
 
         let md = self.render_markdown(&report);
-        fs::write(self.run_dir.join("report.md"), md)?;
+        crate::core::fsutil::write_private(&self.run_dir.join("report.md"), md)?;
 
-        fs::write(self.run_dir.join("report.json"), serde_json::to_string_pretty(&report)?)?;
+        crate::core::fsutil::write_private(&self.run_dir.join("report.json"), serde_json::to_string_pretty(&report)?)?;
 
-        fs::write(self.run_dir.join("report.yaml"), serde_yaml::to_string(&report)?)?;
+        crate::core::fsutil::write_private(&self.run_dir.join("report.yaml"), serde_yaml::to_string(&report)?)?;
 
         let html = self.render_html(&report);
-        fs::write(self.run_dir.join("report.html"), html)?;
+        crate::core::fsutil::write_private(&self.run_dir.join("report.html"), html)?;
 
         let summary = self.render_summary(&report);
-        fs::write(self.run_dir.join("summary.txt"), summary)?;
+        crate::core::fsutil::write_private(&self.run_dir.join("summary.txt"), summary)?;
 
         Ok(())
     }

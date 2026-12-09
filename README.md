@@ -59,7 +59,7 @@ see [docs/WORKSPACE.md](docs/WORKSPACE.md)).
 For the Docker tool execution mode (`--docker`):
 
 - Docker CE or EE installed and running (rootless Docker or Podman's Docker API work too)
-- Internet access to pull `kalilinux/kali-rolling`
+- Internet access to pull the pinned `kalilinux/kali-rolling` digest
 
 The tool container is a sandbox for tools that parse target-controlled data.
 It is **not** privileged, does not share the host PID namespace, and mounts
@@ -134,7 +134,7 @@ Networking:
 
 Docker:
   --docker             Enable Docker mode (Kali Linux container tools)
-  --docker-image <IMG> Docker image (default: kalilinux/kali-rolling)
+  --docker-image <IMG> Docker image, pinned by digest (default: pinned kali-rolling)
 
 VPN:
   --vpn <NAME>         VPN config name (from ./vpn/ directory)

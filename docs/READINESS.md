@@ -6,7 +6,7 @@ What is actually built and working today, with file paths:
 
 - **Build**: `cargo check --offline` and `cargo build --offline` complete successfully (E17/21 local verification)
 - **Tests**: `cargo test --offline` passes all 160 local unit tests (E17/21 verification; no live scan)
-- **Version**: CLI derives its version from Cargo package metadata (`0.1.1`)
+- **Version**: CLI derives its version from Cargo package metadata (`0.2.0`)
 - **Core modules** (9 total, all implemented):
   - `src/modules/recon.rs` — DNS reconnaissance with subdomain enumeration, SRV/CAA/DNSSEC records, zone transfer
   - `src/modules/port_scanner.rs` — Async TCP port scanner with service identification and OS fingerprinting

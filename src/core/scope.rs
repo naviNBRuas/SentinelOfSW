@@ -74,6 +74,10 @@ pub struct ScopeManifest {
     /// Maximum concurrent probes; the smaller of this and `--threads` wins.
     #[serde(default)]
     pub max_concurrency: Option<usize>,
+    /// Allow nikto's denial-of-service (6), command-execution (8) and
+    /// SQL-injection (9) tuning classes. Off unless the program says so.
+    #[serde(default)]
+    pub nikto_intrusive: bool,
 }
 
 static GLOBAL_SCOPE: OnceLock<Option<ScopeManifest>> = OnceLock::new();
@@ -169,6 +173,17 @@ impl ScopeManifest {
         }
     }
 
+    /// True when an `ip` or `cidr` in-scope rule (not a domain or wildcard)
+    /// covers `ip` and no out-of-scope rule excludes it. This is the only way a
+    /// manifest authorizes an internal (loopback, private, tailnet) address.
+    pub fn lists_ip_explicitly(&self, ip: IpAddr) -> bool {
+        let host = ip.to_string();
+        if self.out_of_scope.iter().any(|r| rule_matches(r, &host)) {
+            return false;
+        }
+        self.in_scope.iter().any(|r| matches!(r.kind, RuleKind::Ip | RuleKind::Cidr) && rule_matches(r, &host))
+    }
+
     pub fn permits_module(&self, module: &str) -> bool {
         if CREDENTIAL_MODULES.contains(&module) && !self.credential_testing {
             return false;
@@ -229,6 +244,12 @@ fn cidr_contains(net: IpAddr, bits: u8, ip: IpAddr) -> bool {
 pub fn valid_hostname(s: &str) -> bool {
     let s = s.trim_end_matches('.');
     if s.is_empty() || s.len() > 253 {
+        return false;
+    }
+    // A final all-digit or 0x-hex label is how "127.1", "2130706433" and
+    // "0x7f000001" spell an IPv4 address to libc. Real TLDs are never numeric.
+    let last = s.rsplit('.').next().unwrap_or("");
+    if last.chars().all(|c| c.is_ascii_digit()) || last.to_ascii_lowercase().starts_with("0x") {
         return false;
     }
     s.split('.').all(|l| {
