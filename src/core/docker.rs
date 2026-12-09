@@ -14,6 +14,9 @@ pub const DEFAULT_IMAGE: &str =
     "kalilinux/kali-rolling@sha256:007d88a0c53beea522372fcb259cf07e2134e1fbeb10ac5dcfdaf2b56a3ee8cd";
 
 /// Require an image reference pinned by sha256 digest.
+/// Upper bound in seconds for one `apt-get install` group in the setup container.
+const INSTALL_GROUP_TIMEOUT_SECS: u64 = 1200;
+
 pub fn validate_image(image: &str) -> Result<()> {
     let ok_chars = !image.is_empty()
         && !image.starts_with('-')
@@ -239,7 +242,7 @@ impl DockerManager {
         };
         drop(status);
 
-        send("[Docker] Environment ready — all tools installed.");
+        send("[Docker] Environment ready.");
         Ok(())
     }
 
@@ -263,7 +266,8 @@ cat > /etc/apt/sources.list << 'EOF'
 deb http://http.kali.org/kali kali-rolling main non-free contrib
 deb-src http://http.kali.org/kali kali-rolling main non-free contrib
 EOF
-apt-get update -qq 2>&1 | tail -3
+timeout 300 apt-get update -qq 2>&1 | tail -3
+exit ${PIPESTATUS[0]}
 "#;
 
         send("[Docker] Configuring Kali repositories...");
@@ -273,6 +277,9 @@ apt-get update -qq 2>&1 | tail -3
         let update_ok = update_out.as_ref().map(|o| o.status.success()).unwrap_or(false);
 
         if !update_ok {
+            if update_out.as_ref().map(|o| o.status.code() == Some(124)).unwrap_or(false) {
+                send("[Docker] apt-get update timed out after 300 s.");
+            }
             send("[Docker] Kali repos unreachable — tools cannot be installed.");
             send("[Docker] Continuing with built-in scanners as fallback.");
             send("[Docker] Full tool support requires internet/VPN access.");
@@ -284,18 +291,23 @@ apt-get update -qq 2>&1 | tail -3
         // Groups of packages — each group tries to install, failing gracefully
         let tool_groups = vec![
             "nmap ffuf gobuster nikto hydra exploitdb dirbuster sshpass",
-            "enum4linux-ng smbclient smbmap ldap-utils dnsutils wordlist",
+            "enum4linux-ng smbclient smbmap ldap-utils dnsutils wordlists dirb",
             "dnsrecon theharvester curl wget sslscan whois netcat-openbsd",
         ];
         for group in &tool_groups {
             let cmd = format!(
-                "DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {} 2>&1 | tail -3",
-                group
+                "DEBIAN_FRONTEND=noninteractive timeout {} apt-get install -y --no-install-recommends {} 2>&1 | tail -3; exit ${{PIPESTATUS[0]}}",
+                INSTALL_GROUP_TIMEOUT_SECS, group
             );
             let result = Command::new("docker")
                 .args(["exec", name, "bash", "-c", &cmd])
                 .output().await;
             if let Ok(output) = result {
+                if output.status.code() == Some(124) {
+                    send(&format!("[Docker] apt-get install timed out after {} s for: {}", INSTALL_GROUP_TIMEOUT_SECS, group));
+                } else if !output.status.success() {
+                    send(&format!("[Docker] apt-get install failed for: {}", group));
+                }
                 let out = String::from_utf8_lossy(&output.stdout);
                 let tail: Vec<&str> = out.lines().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect();
                 for line in tail {

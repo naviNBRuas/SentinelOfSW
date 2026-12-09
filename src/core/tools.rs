@@ -113,9 +113,10 @@ use crate::core::throttle::Pacing;
 
 /// nmap pacing: never faster than `-T3`, `--max-rate` / `--scan-delay` from
 /// the effective rate limit, and a connect scan (`-sT`) so it needs neither
-/// root nor NET_RAW inside the sandbox.
+/// root nor NET_RAW inside the sandbox. `--unprivileged` is required: Kali's
+/// nmap wrapper adds `--privileged`, which aborts without NET_RAW.
 pub fn nmap_pacing_args(p: &Pacing) -> Vec<String> {
-    let mut a: Vec<String> = vec!["-sT".into(), "-T3".into()];
+    let mut a: Vec<String> = vec!["--unprivileged".into(), "-sT".into(), "-T3".into()];
     if let Some(r) = p.rate_per_sec {
         a.push("--max-rate".into());
         a.push(r.to_string());
@@ -288,6 +289,7 @@ mod pacing_arg_tests {
     fn nmap_gets_rate_delay_and_t3() {
         let a = nmap_pacing_args(&limited());
         assert!(a.contains(&"-T3".to_string()) && a.contains(&"-sT".to_string()));
+        assert!(a.contains(&"--unprivileged".to_string()));
         assert!(a.windows(2).any(|w| w == ["--max-rate", "2"]));
         assert!(a.windows(2).any(|w| w == ["--scan-delay", "500ms"]));
         assert!(!a.iter().any(|x| x == "-T4" || x == "-T5"));
