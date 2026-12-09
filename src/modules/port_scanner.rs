@@ -115,6 +115,7 @@ impl PortScanner {
         let cfg = Settings::global();
         let banner_timeout = cfg.banner_timeout();
         let addr = format!("{}:{}", target, port);
+        crate::core::throttle::pace().await;
         match timeout(banner_timeout, TcpStream::connect(&addr)).await {
             Ok(Ok(mut stream)) => {
                 let mut buf = vec![0u8; 1024];
@@ -238,6 +239,7 @@ impl PortScanner {
 
                 let addr = format!("{}:{}", target, port);
                 let t = Instant::now();
+                crate::core::throttle::pace().await;
                 let result = timeout(connect_timeout, TcpStream::connect(&addr)).await;
                 let elapsed = t.elapsed();
                 match result {

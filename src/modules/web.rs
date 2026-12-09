@@ -115,6 +115,7 @@ impl Module for WebEnum {
                     format!("http://{}:{}", target, port)
                 };
                 let _ = tx.send(format!("[Web Enum] Trying {}", url)).await;
+                crate::core::throttle::pace().await;
                 match client.get(&url).send().await {
                     Ok(resp) if resp.status().as_u16() < 400 || resp.status().as_u16() == 403 || resp.status().as_u16() == 401 => {
                         let _ = tx.send(format!("[Web Enum] Found web service at {} (status {})", url, resp.status())).await;
@@ -144,6 +145,7 @@ impl Module for WebEnum {
 
             // Check robots.txt
             let robots_url = format!("{}/robots.txt", service_base);
+            crate::core::throttle::pace().await;
             match client.get(&robots_url).send().await {
                 Ok(resp) if resp.status().as_u16() == 200 => {
                     let body = resp.text().await.unwrap_or_default();
@@ -175,6 +177,7 @@ impl Module for WebEnum {
 
                 handles.push(tokio::spawn(async move {
                     let _permit = sem.acquire().await.unwrap();
+                    crate::core::throttle::pace().await;
                     let result = client.get(&url).send().await;
                     drop(_permit);
                     match result {
@@ -213,6 +216,7 @@ impl Module for WebEnum {
 
         // Tech stack detection
         let root_url = format!("{}/", base);
+        crate::core::throttle::pace().await;
         match client.get(&root_url).send().await {
             Ok(resp) => {
                 let status = resp.status().as_u16();
@@ -445,6 +449,7 @@ impl Module for WebEnum {
 
                     handles.push(tokio::spawn(async move {
                         let _permit = sem.acquire().await.unwrap();
+                        crate::core::throttle::pace().await;
                         let result = client.get(&url).send().await;
                         drop(_permit);
                         match result {
@@ -534,6 +539,7 @@ impl Module for WebEnum {
         let mut findings = Vec::new();
         for url in urls {
             let _ = tx.send(format!("[Web Enum] Harvesting secrets from {}", url)).await;
+            crate::core::throttle::pace().await;
             let body = match client.get(url).send().await {
                 Ok(resp) if resp.status().is_success() => resp.text().await.unwrap_or_default(),
                 Ok(resp) => {

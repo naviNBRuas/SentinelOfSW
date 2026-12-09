@@ -189,11 +189,11 @@ impl Settings {
     }
 
     pub fn port_scan_concurrency(&self) -> usize {
-        self.concurrency.port_scan_batch
+        crate::core::throttle::concurrency(self.concurrency.port_scan_batch)
     }
 
     pub fn port_scan_ctf_concurrency(&self) -> usize {
-        self.concurrency.port_scan_ctf_batch
+        crate::core::throttle::concurrency(self.concurrency.port_scan_ctf_batch)
     }
 
     pub fn dns_semaphore(&self) -> usize {
@@ -201,7 +201,7 @@ impl Settings {
     }
 
     pub fn web_semaphore(&self) -> usize {
-        self.concurrency.web_semaphore
+        crate::core::throttle::concurrency(self.concurrency.web_semaphore)
     }
 
     pub fn report_path(&self) -> &str {

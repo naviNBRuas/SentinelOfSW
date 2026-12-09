@@ -179,6 +179,7 @@ impl Module for SmbEnum {
         let addr = format!("{}:445", target);
         let _ = tx.send(format!("[SMB] Connecting to {}...", addr)).await;
 
+        crate::core::throttle::pace().await;
         match timeout(Settings::global().banner_timeout(), TcpStream::connect(&addr)).await {
             Ok(Ok(mut stream)) => {
                 let _ = tx.send("[SMB] Connected to port 445".into()).await;

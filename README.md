@@ -37,18 +37,37 @@
 ### Build from source
 
 ```bash
-git clone https://github.com/yourusername/sentinel.git
-cd sentinel
+git clone https://git.nbr.company/navinbruas/SentinelOfSW.git
+cd SentinelOfSW
 cargo build --release
 ./target/release/sentinel --help
 ```
+
+### Install for your user
+
+```bash
+cargo install --locked --path .   # installs ~/.cargo/bin/sentinel
+sentinel --version
+```
+
+`settings.toml`, `./vpn/` and `./reports/` are resolved from the working
+directory, so run Sentinel from a directory you own (for example a workspace,
+see [docs/WORKSPACE.md](docs/WORKSPACE.md)).
 
 ### Optional Dependencies
 
 For the Docker tool execution mode (`--docker`):
 
-- Docker CE or EE installed and running
+- Docker CE or EE installed and running (rootless Docker or Podman's Docker API work too)
 - Internet access to pull `kalilinux/kali-rolling`
+
+The tool container is a sandbox for tools that parse target-controlled data.
+It is **not** privileged, does not share the host PID namespace, and mounts
+neither the host filesystem nor the Docker socket. Tools run through
+`docker exec` with an argv list and no shell. The container uses the default
+`bridge` network. Use `--docker-network <name>` to attach it to a lab network,
+or `--docker-network host` to reach services that are bound to the host's
+localhost.
 
 For VPN management (`--vpn`):
 
@@ -130,9 +149,20 @@ History:
   --history            List past sessions from database
   --history-id <N>     Load and display a specific session by ID
 
+Engagement (see docs/WORKSPACE.md):
+  --scope <FILE>       Scope manifest; out-of-scope targets are refused (exit 3)
+  --workspace <DIR>    Write the run to <DIR>/runs/<run-id>/
+  --run-id <ID>        Run id inside the workspace (default: UTC timestamp)
+  --modules <LIST>     Only run these modules (e.g. recon,port_scan,web)
+  --docker-network <N> Docker network for the tool container (default: bridge)
+
 Config:
   --help               Show full help with examples
 ```
+
+`--rate-limit` and `--threads` apply to every module that opens connections
+(port scan, banner grabs, web requests, SMB and credential probes). Hydra
+brute force runs only in `--ctf` and `--full` modes.
 
 ### Examples
 

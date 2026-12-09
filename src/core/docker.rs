@@ -21,6 +21,7 @@ pub struct DockerManager {
     pub status: Arc<Mutex<DockerStatus>>,
     pub image: String,
     container_name: String,
+    network: String,
     should_stop: Arc<AtomicBool>,
 }
 
@@ -32,8 +33,35 @@ impl DockerManager {
             status: Arc::new(Mutex::new(DockerStatus::Unavailable)),
             image,
             container_name,
+            network: "bridge".to_string(),
             should_stop: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Use `network` for the tool container (`bridge`, `host`, or a named
+    /// Docker network). Only names of [A-Za-z0-9_.-] are accepted.
+    pub fn with_network(mut self, network: &str) -> Result<Self> {
+        if network.is_empty() || network.starts_with('-')
+            || !network.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-') {
+            anyhow::bail!("invalid Docker network name {:?}", network);
+        }
+        self.network = network.to_string();
+        Ok(self)
+    }
+
+    /// `docker run` arguments for the tool container.
+    pub fn run_args(&self) -> Vec<String> {
+        vec![
+            "run".into(), "-d".into(),
+            "--name".into(), self.container_name.clone(),
+            "--network".into(), self.network.clone(),
+            "--security-opt".into(), "no-new-privileges".into(),
+            "--pids-limit".into(), "512".into(),
+            "--memory".into(), "2g".into(),
+            "--label".into(), "org.sentinel.role=tool-sandbox".into(),
+            self.image.clone(),
+            "sleep".into(), "infinity".into(),
+        ]
     }
 
     pub async fn is_available() -> bool {
@@ -84,21 +112,17 @@ impl DockerManager {
             .args(["rm", "-f", &self.container_name])
             .output().await;
 
-        // Start container with host networking and privileged mode
-        send("[Docker] Starting container...");
+        // Start the tool container. It is a sandbox for tools that parse
+        // target-controlled data, so it gets no host access: not privileged,
+        // no host PID namespace, no host filesystem, no Docker socket (any of
+        // those would turn a tool exploit into root on the host). Network is
+        // the default bridge unless the operator picks one (`--docker-network`,
+        // e.g. a lab network, or `host` to reach services bound to localhost).
+        send(&format!("[Docker] Starting container (network: {})...", self.network));
 
+        let run_args = self.run_args();
         let output = Command::new("docker")
-            .args([
-                "run", "-d",
-                "--name", &self.container_name,
-                "--network", "host",
-                "--privileged",
-                "--pid=host",
-                "-v", "/:/mnt/host:ro",
-                "-v", "/var/run/docker.sock:/var/run/docker.sock",
-                &self.image,
-                "sleep", "infinity",
-            ])
+            .args(&run_args)
             .output()
             .await
             .context("Failed to start Docker container")?;
@@ -227,18 +251,17 @@ apt-get update -qq 2>&1 | tail -3
             }
         };
 
-        let mut cmd_args = vec!["exec", &container, "bash", "-c"];
-        let full_cmd = format!("{} {} 2>&1", tool, args.join(" "));
-        cmd_args.push(&full_cmd);
-
+        let argv = exec_argv(&container, None, tool, args);
         let output = Command::new("docker")
-            .args(&cmd_args)
+            .args(&argv)
             .output()
             .await
             .context(format!("Failed to execute {} in Docker container", tool))?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        // Callers parse stdout; the old shell form merged stderr into it.
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        stdout.push_str(&stderr);
 
         Ok((stdout, stderr))
     }
@@ -252,15 +275,17 @@ apt-get update -qq 2>&1 | tail -3
             }
         };
 
-        let full_cmd = format!("timeout {} {} {} 2>&1", timeout_secs, tool, args.join(" "));
+        let argv = exec_argv(&container, Some(timeout_secs), tool, args);
         let output = Command::new("docker")
-            .args(["exec", &container, "bash", "-c", &full_cmd])
+            .args(&argv)
             .output()
             .await
             .context(format!("Failed to execute {} in Docker container", tool))?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        // Callers parse stdout; the old shell form merged stderr into it.
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        stdout.push_str(&stderr);
 
         Ok((stdout, stderr))
     }
@@ -285,9 +310,20 @@ impl Drop for DockerManager {
         if !self.should_stop.load(Ordering::Relaxed) {
             self.should_stop.store(true, Ordering::Relaxed);
             let name = self.container_name.clone();
-            tokio::spawn(async move {
-                let _ = Command::new("docker").args(["rm", "-f", &name]).output().await;
-            });
+            // Only a manager that started a container has anything to remove;
+            // outside a Tokio runtime fall back to a blocking call instead of
+            // panicking in tokio::spawn.
+            match tokio::runtime::Handle::try_current() {
+                Ok(h) => {
+                    h.spawn(async move {
+                        let _ = Command::new("docker").args(["rm", "-f", &name]).output().await;
+                    });
+                }
+                Err(_) => {
+                    let _ = std::process::Command::new("docker").args(["rm", "-f", &name])
+                        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                }
+            }
         }
     }
 }
@@ -321,5 +357,57 @@ impl DockerBuilder {
             return Err(anyhow::anyhow!("Docker is not available"));
         }
         Ok(mgr)
+    }
+}
+
+/// `docker exec` argv for one tool run. Arguments are passed as separate argv
+/// elements, never through a shell, so a target or a value parsed from target
+/// output cannot inject commands into the container.
+pub fn exec_argv(container: &str, timeout_secs: Option<u64>, tool: &str, args: &[&str]) -> Vec<String> {
+    let mut argv: Vec<String> = vec!["exec".into(), container.to_string()];
+    if let Some(t) = timeout_secs {
+        argv.push("timeout".into());
+        argv.push(t.to_string());
+    }
+    argv.push(tool.to_string());
+    argv.extend(args.iter().map(|a| a.to_string()));
+    argv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_has_no_host_access() {
+        let m = DockerManager::new(None);
+        m.should_stop.store(true, Ordering::Relaxed);
+        let args = m.run_args();
+        let joined = args.join(" ");
+        for banned in ["--privileged", "--pid=host", "docker.sock", "/:/mnt/host", "--network host"] {
+            assert!(!joined.contains(banned), "run args contain {}: {}", banned, joined);
+        }
+        assert!(joined.contains("no-new-privileges"));
+        assert!(joined.contains("--network bridge"));
+    }
+
+    #[test]
+    fn network_names_are_validated() {
+        let mk = || {
+            let m = DockerManager::new(None);
+            m.should_stop.store(true, Ordering::Relaxed);
+            m
+        };
+        assert!(mk().with_network("sentinel-lab").is_ok());
+        assert!(mk().with_network("host").is_ok());
+        assert!(mk().with_network("--privileged").is_err());
+        assert!(mk().with_network("a b").is_err());
+    }
+
+    #[test]
+    fn exec_argv_never_uses_a_shell() {
+        let argv = exec_argv("c1", Some(30), "nmap", &["-p", "80", "a.com;id"]);
+        assert_eq!(argv, vec!["exec", "c1", "timeout", "30", "nmap", "-p", "80", "a.com;id"]);
+        assert!(!argv.iter().any(|a| a == "bash" || a == "sh" || a == "-c"));
     }
 }

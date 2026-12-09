@@ -142,6 +142,29 @@ struct Cli {
     /// Global timeout in seconds (overrides config)
     #[arg(long)]
     timeout: Option<u64>,
+
+    /// Engagement scope manifest (JSON). Sentinel refuses targets outside it and
+    /// runs only the modules it allows (see docs/WORKSPACE.md)
+    #[arg(long, value_name = "FILE")]
+    scope: Option<String>,
+
+    /// Engagement workspace directory: the run is written to
+    /// <DIR>/runs/<run-id>/ (report.json, reports/, scope.json)
+    #[arg(long, value_name = "DIR")]
+    workspace: Option<String>,
+
+    /// Run id inside the workspace (default: UTC timestamp); [A-Za-z0-9_.-] only
+    #[arg(long, value_name = "ID")]
+    run_id: Option<String>,
+
+    /// Only run these modules (comma-separated, e.g. "recon,port_scan,web")
+    #[arg(long, value_name = "LIST")]
+    modules: Option<String>,
+
+    /// Docker network for the tool container (default: bridge; "host" to reach
+    /// services bound to localhost, or a named lab network)
+    #[arg(long, value_name = "NAME")]
+    docker_network: Option<String>,
 }
 
 #[tokio::main]
@@ -174,6 +197,22 @@ async fn main() -> anyhow::Result<()> {
         rate_limit: cli.rate_limit,
         timeout: cli.timeout,
     });
+
+    // Engagement scope and module allowlist (process-wide, before any scan).
+    let manifest = match cli.scope.as_deref() {
+        Some(path) => match crate::core::scope::ScopeManifest::load(path) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("Error: {:#}", e);
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
+    crate::core::scope::set_global(manifest.clone());
+    crate::core::scope::set_module_filter(cli.modules.as_ref().map(|s| {
+        s.split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect()
+    }));
 
     // Handle --vpn-list
     if cli.vpn_list {
@@ -232,8 +271,24 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let target_str = cli.target.as_deref().unwrap_or("");
+    if cli.target.is_none() && manifest.is_some() {
+        eprintln!("Error: --scope needs a target on the command line");
+        std::process::exit(2);
+    }
     let target = if !target_str.is_empty() {
         let t = Target::detect(target_str);
+        if let Err(e) = t.validate() {
+            eprintln!("Error: {}", e);
+            std::process::exit(2);
+        }
+        if let Some(m) = manifest.as_ref() {
+            for h in t.hosts() {
+                if let Err(why) = m.permits_host(&crate::core::target::host_of(&h)) {
+                    eprintln!("Error: out of scope: {}", why);
+                    std::process::exit(3);
+                }
+            }
+        }
         let hosts = t.hosts();
         if hosts.len() > 1 && !cli.headless {
             eprintln!("[Target] CIDR detected: expanded to {} hosts", hosts.len());
@@ -257,6 +312,31 @@ async fn main() -> anyhow::Result<()> {
         WorkflowMode::Stealth
     } else {
         WorkflowMode::Beginner
+    };
+
+    // Workspace run directory: reports and report.json go under it.
+    let run_dir: Option<std::path::PathBuf> = match cli.workspace.as_deref() {
+        Some(ws) => {
+            let run_id = cli.run_id.clone().unwrap_or_else(|| chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string());
+            if run_id.is_empty() || !run_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-') || run_id.starts_with('.') {
+                eprintln!("Error: invalid --run-id {:?}", run_id);
+                std::process::exit(2);
+            }
+            let dir = std::path::Path::new(ws).join("runs").join(&run_id);
+            if let Err(e) = std::fs::create_dir_all(dir.join("reports")) {
+                eprintln!("Error: cannot create workspace run dir {}: {}", dir.display(), e);
+                std::process::exit(2);
+            }
+            if let Some(m) = manifest.as_ref() {
+                let _ = std::fs::write(dir.join("scope.json"), serde_json::to_string_pretty(m).unwrap_or_default());
+            }
+            Some(dir)
+        }
+        None => None,
+    };
+    let output_dir: Option<String> = match run_dir.as_ref() {
+        Some(d) => Some(d.join("reports").to_string_lossy().into_owned()),
+        None => cli.output_dir.clone(),
     };
 
     // Initialize VPN if requested
@@ -293,7 +373,13 @@ async fn main() -> anyhow::Result<()> {
     let _docker_mgr = if cli.docker {
         let _ = Settings::global();
         let image = cli.docker_image.as_deref().unwrap_or_else(|| Settings::global().docker_image());
-        let mgr = DockerManager::new(Some(image));
+        let mgr = match DockerManager::new(Some(image)).with_network(cli.docker_network.as_deref().unwrap_or("bridge")) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                std::process::exit(2);
+            }
+        };
         let send = |msg: &str| eprintln!("{}", msg);
         match mgr.initialize(send).await {
             Ok(()) => {
@@ -321,7 +407,7 @@ async fn main() -> anyhow::Result<()> {
             if targets.len() > 1 && !cli.json {
                 println!("\n--- Scanning host {}/{}: {} ---", i + 1, targets.len(), host);
             }
-            match run_headless(host, mode, vpn_mgr.clone(), cli.output_dir.as_deref()).await {
+            match run_headless(host, mode, vpn_mgr.clone(), output_dir.as_deref()).await {
                 Ok(Some(store)) => {
                     let paths = store.attack_paths.clone();
                     for f in store.findings { all_findings.add(f); }
@@ -344,13 +430,17 @@ async fn main() -> anyhow::Result<()> {
                 findings: Vec<crate::core::findings::Finding>,
                 attack_paths: Vec<crate::core::findings::AttackPath>,
                 reports_dir: String,
+                sentinel_version: &'static str,
+                program_id: Option<String>,
+                scope_snapshot_id: Option<String>,
+                run_dir: Option<String>,
             }
             let target_display = if targets.len() == 1 {
                 targets[0].clone()
             } else {
                 format!("{} targets", targets.len())
             };
-            println!("{}", serde_json::to_string_pretty(&JsonOutput {
+            let doc = serde_json::to_string_pretty(&JsonOutput {
                 target: target_display,
                 mode: mode.to_string(),
                 timestamp: chrono::Utc::now().to_rfc3339(),
@@ -365,8 +455,16 @@ async fn main() -> anyhow::Result<()> {
                 },
                 findings: all_findings.findings,
                 attack_paths: all_attack_paths,
-                reports_dir: cli.output_dir.unwrap_or_else(|| Settings::global().report_path().to_string()),
-            })?);
+                reports_dir: output_dir.clone().unwrap_or_else(|| Settings::global().report_path().to_string()),
+                sentinel_version: env!("CARGO_PKG_VERSION"),
+                program_id: manifest.as_ref().map(|m| m.program_id.clone()).filter(|s| !s.is_empty()),
+                scope_snapshot_id: manifest.as_ref().map(|m| m.snapshot_id.clone()).filter(|s| !s.is_empty()),
+                run_dir: run_dir.as_ref().map(|d| d.to_string_lossy().into_owned()),
+            })?;
+            if let Some(d) = run_dir.as_ref() {
+                std::fs::write(d.join("report.json"), &doc)?;
+            }
+            println!("{}", doc);
         } else if targets.len() > 1 {
             let counts = all_findings.count_by_severity();
             println!("\n{}", "=".repeat(50));
@@ -386,7 +484,12 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     } else {
-        run_tui(target_str, mode, vpn_mgr.clone(), cli.output_dir.as_deref()).await?;
+        run_tui(target_str, mode, vpn_mgr.clone(), output_dir.as_deref()).await?;
+    }
+
+    // Remove the tool container now instead of relying on Drop at exit.
+    if let Some(ref mgr) = _docker_mgr {
+        let _ = mgr.cleanup().await;
     }
 
     // Cleanup VPN
@@ -784,6 +887,11 @@ async fn run_scanner(target: &str, mode: WorkflowMode, tx: mpsc::Sender<String>,
     let phase1_modules = ["recon", "port_scan"];
 
     for &module_name in &phase1_modules {
+        if !crate::core::scope::module_allowed(module_name) {
+            let _ = tx.send(format!("[INFO] Skipping {} (not allowed by --modules/--scope)", module_name)).await;
+            mark_task(module_name, TaskStatus::Completed);
+            continue;
+        }
         if let Some(module) = registry.get(module_name) {
             mark_task(module_name, TaskStatus::Running);
             let _ = tx.send(format!("[INFO] Starting: {} ({})", module.name(), module_name)).await;
@@ -840,6 +948,11 @@ async fn run_scanner(target: &str, mode: WorkflowMode, tx: mpsc::Sender<String>,
         if phase1_modules.contains(&step.module.as_str()) || step.module == "attack_path" {
             continue;
         }
+        if !crate::core::scope::module_allowed(&step.module) {
+            let _ = tx.send(format!("[INFO] Skipping {} (not allowed by --modules/--scope)", step.module)).await;
+            mark_task(&step.module, TaskStatus::Completed);
+            continue;
+        }
 
         if let Some(module) = registry.get(&step.module) {
             mark_task(&step.module, TaskStatus::Running);
@@ -869,7 +982,8 @@ async fn run_scanner(target: &str, mode: WorkflowMode, tx: mpsc::Sender<String>,
     // follow-up runs (credential reuse, secret harvest) that were not in the
     // static plan. Every fired trigger is logged with its rationale.
     let engine = AdaptiveEngine::default();
-    for round in 1..=engine.max_rounds {
+    let adaptive_rounds = if crate::core::scope::adaptive_allowed() { engine.max_rounds } else { 0 };
+    for round in 1..=adaptive_rounds {
         let followups = {
             if let (Ok(o), Ok(mut c)) = (orch.lock(), scan_ctx.lock()) {
                 engine.evaluate(&o.findings, &mut c, &open_ports)
@@ -883,6 +997,9 @@ async fn run_scanner(target: &str, mode: WorkflowMode, tx: mpsc::Sender<String>,
         let _ = tx.send(format!("[CHAIN] Round {}: {} follow-up action(s) scheduled", round, followups.len())).await;
         for fu in followups {
             let _ = tx.send(format!("[CHAIN] {} → {}", fu.module, fu.rationale)).await;
+            if !crate::core::scope::module_allowed(&fu.module) {
+                continue;
+            }
             if let Some(module) = registry.get(&fu.module) {
                 match module.execute_adaptive(target, &open_ports, &mode, &fu.intent, scan_ctx.clone(), tx.clone()).await {
                     Ok(findings) => {

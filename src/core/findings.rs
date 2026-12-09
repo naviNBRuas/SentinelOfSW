@@ -1,4 +1,9 @@
 use chrono::Utc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Per-process sequence so two findings created in the same second by the same
+/// module still get distinct ids (callers key findings and evidence by id).
+static FINDING_SEQ: AtomicU64 = AtomicU64::new(1);
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -50,7 +55,7 @@ pub struct Finding {
 impl Finding {
     pub fn new(target: &str, module: &str, title: &str, description: &str, severity: Severity) -> Self {
         Self {
-            id: format!("{}-{}-{}", module, target, Utc::now().timestamp()),
+            id: format!("{}-{}-{}-{}", module, target, Utc::now().timestamp(), FINDING_SEQ.fetch_add(1, Ordering::Relaxed)),
             target: target.to_string(),
             module: module.to_string(),
             title: title.to_string(),
@@ -106,7 +111,7 @@ pub struct AttackStep {
 impl AttackPath {
     pub fn new(name: &str, description: &str, likelihood: f32, impact: Severity) -> Self {
         Self {
-            id: format!("path-{}", Utc::now().timestamp()),
+            id: format!("path-{}-{}", Utc::now().timestamp(), FINDING_SEQ.fetch_add(1, Ordering::Relaxed)),
             name: name.to_string(),
             steps: Vec::new(),
             likelihood,

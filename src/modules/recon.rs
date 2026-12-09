@@ -74,6 +74,12 @@ async fn attempt_axfr(domain: &str) -> Result<Option<Vec<String>>, anyhow::Error
 
     // Try each nameserver
     for ns in &ns_records {
+        // A zone transfer is an active request to the nameserver, which is
+        // usually a third party (registrar/CDN DNS). Only try it when the
+        // nameserver itself is in the engagement scope.
+        if !crate::core::scope::host_allowed(ns) {
+            continue;
+        }
         let addr = format!("{}:53", ns);
         if let Ok(mut stream) = TcpStream::connect(&addr).await {
             // Build AXFR query packet

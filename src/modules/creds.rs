@@ -53,7 +53,8 @@ impl Module for CredChecker {
 
         // Try hydra via Docker for HTTP/SSH/FTP brute-force in CTF mode
         if let Some(docker) = global_docker() {
-            if matches!(mode, WorkflowMode::Ctf) || matches!(mode, WorkflowMode::Beginner) {
+            // Brute force is for labs/CTFs only: never in the default (Beginner) mode.
+            if matches!(mode, WorkflowMode::Ctf) || matches!(mode, WorkflowMode::Full) {
                 for &port in open_ports {
                     let service = service_from_port(port);
                     let hydra_service = match port {
@@ -258,6 +259,7 @@ fn parse_credential_evidence(ev: &str) -> Option<Credential> {
 
 async fn try_login(target: &str, port: u16, service: &str, user: &str, pass: &str) -> bool {
     let addr = format!("{}:{}", target, port);
+    crate::core::throttle::pace().await;
     match timeout(Settings::global().connect_timeout(), TcpStream::connect(&addr)).await {
         Ok(Ok(mut stream)) => {
             match service {
@@ -434,6 +436,7 @@ async fn check_http_basic(target: &str, port: u16, user: &str, pass: &str) -> bo
         Err(_) => return false,
     };
 
+    crate::core::throttle::pace().await;
     match client.get(&url).basic_auth(user, Some(pass)).send().await {
         Ok(resp) => resp.status().as_u16() != 401,
         Err(_) => false,

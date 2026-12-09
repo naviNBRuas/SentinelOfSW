@@ -73,6 +73,44 @@ impl Target {
         }
     }
 
+    /// Reject input that is not a plain IP, host name, http(s) URL or IPv4
+    /// CIDR (at most /16). Targets end up as arguments to external tools, so
+    /// anything else (option-looking strings, shell metacharacters, spaces) is
+    /// refused before a scan starts.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.raw.starts_with('-') {
+            return Err(format!("target {:?} looks like an option", self.raw));
+        }
+        match &self.target_type {
+            TargetType::Ip(_) => Ok(()),
+            TargetType::Cidr(c) => {
+                if expand_cidr_str(c).is_some() {
+                    Ok(())
+                } else {
+                    Err(format!("CIDR {:?} is invalid, not IPv4, or wider than /16", c))
+                }
+            }
+            TargetType::Domain(d) => {
+                if crate::core::scope::valid_hostname(d) {
+                    Ok(())
+                } else {
+                    Err(format!("target {:?} is not a valid host name", d))
+                }
+            }
+            TargetType::Url(u) => {
+                if !(u.starts_with("http://") || u.starts_with("https://")) {
+                    return Err(format!("URL {:?} must use http or https", u));
+                }
+                let host = host_of(&self.normalized);
+                if host.parse::<IpAddr>().is_ok() || crate::core::scope::valid_hostname(&host) {
+                    Ok(())
+                } else {
+                    Err(format!("URL host {:?} is not a valid host name", host))
+                }
+            }
+        }
+    }
+
     /// Return a list of target strings to scan.
     /// For CIDR, this expands to all hosts in the range.
     /// For single IP/domain, returns just `[normalized]`.
@@ -111,6 +149,21 @@ pub fn expand_cidr_str(cidr: &str) -> Option<Vec<String>> {
     )
 }
 
+/// The bare host of a `host`, `host:port` or `[v6]:port` string.
+pub fn host_of(hostport: &str) -> String {
+    let h = hostport.trim();
+    if let Some(rest) = h.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("").to_string();
+    }
+    if h.parse::<IpAddr>().is_ok() {
+        return h.to_string();
+    }
+    match h.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => host.to_string(),
+        _ => h.to_string(),
+    }
+}
+
 fn strip_common_ports(host: &str) -> String {
     let parts: Vec<&str> = host.split(':').collect();
     if parts.len() == 2 {
@@ -126,6 +179,28 @@ fn strip_common_ports(host: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_validate_rejects_injection_and_options() {
+        assert!(Target::detect("10.10.10.10").validate().is_ok());
+        assert!(Target::detect("scanme.nmap.org").validate().is_ok());
+        assert!(Target::detect("http://localhost:3000/").validate().is_ok());
+        assert!(Target::detect("10.0.0.0/24").validate().is_ok());
+        assert!(Target::detect("--docker").validate().is_err());
+        assert!(Target::detect("a.com;id").validate().is_err());
+        assert!(Target::detect("a.com $(id)").validate().is_err());
+        assert!(Target::detect("ftp://a.com").validate().is_err());
+        assert!(Target::detect("10.0.0.0/8").validate().is_err());
+        assert!(Target::detect("http://a.com`id`/").validate().is_err());
+    }
+
+    #[test]
+    fn test_host_of() {
+        assert_eq!(host_of("a.com:3000"), "a.com");
+        assert_eq!(host_of("a.com"), "a.com");
+        assert_eq!(host_of("[::1]:80"), "::1");
+        assert_eq!(host_of("::1"), "::1");
+    }
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]

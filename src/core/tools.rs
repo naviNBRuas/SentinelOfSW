@@ -159,7 +159,8 @@ pub async fn run_hydra(target: &str, service: &str, port: u16, user: &str, passl
 
 /// Wrapper: run Searchsploit
 pub async fn run_searchsploit(query: &str, docker: Option<&DockerManager>, timeout: u64) -> ToolResult {
-    let args = vec![query];
+    // One argv element per search term (the old shell form split on spaces).
+    let args: Vec<&str> = query.split_whitespace().collect();
     run_tool("searchsploit", &args, docker, timeout).await
 }
 
